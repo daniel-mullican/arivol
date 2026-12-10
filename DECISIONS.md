@@ -1,75 +1,115 @@
 # arivol: decisions and trade-offs
 
-Each entry is a decision I made, the alternative I rejected, what it cost, and what would make me change my mind.
+Each entry is a decision I made, the alternative I rejected, what it cost, and what would make me change my mind. Two of the original decisions were later reversed. They stay here with the reasoning for the reversal, because knowing when to undo a decision is part of the job.
 
 ---
 
-## 1. Federate across systems of record instead of mirroring into one database
+## 1. Own the CRM in Postgres. Reversed from federation.
 
-**Chose:** one owner per object. Supabase owns delivery, HubSpot owns CRM, Stripe owns billing. The platform joins them at read time through federation IDs.
+**Originally chose:** one owner per object across three systems. An outside CRM owned the relationship, Stripe owned billing, Postgres owned delivery, and the platform joined them at read time.
 
-**Rejected:** mirroring CRM and billing data into Postgres and reconciling on a schedule.
+**Now:** Postgres owns the relationship too. The outside CRM was removed entirely, code and columns included, not left behind a feature flag.
 
-**Why:** a mirror is a second copy, and two copies of a fact will eventually disagree. Reconciliation logic is the code most likely to be wrong and least likely to be tested, and it fails silently. Federation removes the failure mode instead of monitoring for it.
+**Why it changed:** the platform had already built the pipeline, the account record and the activity timeline, so the outside CRM was duplicating a surface that existed, which is the exact waste the practice sells against. The write path to it was also a standing hazard: an integration that can write to a CRM can write to the wrong one. A flag that can only re-enable a risk is not a feature, so it went.
 
-**Cost:** reads are slower and depend on third-party availability. A HubSpot outage degrades the pipeline view. Cross-system reporting cannot be done with a single SQL query.
+**Why federation was right at the time:** a second copy of a fact eventually disagrees with the first. That reasoning still holds, and it is why the CRM moved in rather than being mirrored in.
 
-**Would revisit if:** read volume or reporting complexity grew past what live joins can serve. The answer then is a read-only projection with an explicit staleness timestamp on screen, not a writable mirror.
+**Cost:** no third-party CRM features for free. Sequencing, enrichment hooks and reporting had to be built or brought in from a narrower tool.
+
+**Would revisit if:** a second operator joined whose workflow genuinely lived in a standard CRM. The answer then is a read-only projection out of Postgres, not a second writable copy.
 
 ---
 
 ## 2. Treat webhooks as invalidation signals, not as the write path
 
-**Chose:** verify the signature, then refresh from the owning system.
+**Chose:** verify the signature, then refresh from the owning system. Still how Stripe works here.
 
 **Rejected:** writing the webhook payload straight into local state.
 
-**Why:** webhooks arrive out of order, duplicate, and get missed. Anything that treats the payload as authoritative inherits all three problems. Fetching after the signal means the read is current regardless of what the delivery layer did.
+**Why:** webhooks arrive out of order, duplicate, and get missed. Anything that treats the payload as authoritative inherits all three problems.
 
 **Cost:** an extra API call per event, and lag when a webhook is missed entirely.
 
 ---
 
-## 3. Abstract signal slots instead of per-client scoring code
+## 3. The method lives in one framework-free library
 
-**Chose:** a per-tenant schema that maps a client's arbitrary field names onto abstract signal slots. The engine only ever sees slots.
+**Chose:** the work-debt math (ghost headcount, ghost stack, and the join where both land on one workflow) in plain modules with no React and no server imports, read by the cockpit, the client portal, the report generator and the MCP server.
 
-**Rejected:** a scoring module written per engagement.
+**Rejected:** calculations inside the screens that display them.
 
-**Why:** per-client code means the method cannot improve for everyone at once, and the fifth client costs as much to onboard as the first. Mapping is configuration, and configuration is reviewable by someone who is not an engineer.
+**Why:** the method is the product. If the portal and the report compute a number two ways, a client will eventually see two numbers. Two rules are encoded there so they cannot be relaxed by a new screen: savings are never shown as one blended figure, always split into recovery tiers, and an unverified line is never presented as measured.
 
-**Cost:** an indirection layer to reason about, and a genuinely unusual client signal has to be forced into a slot or the schema has to grow.
-
----
-
-## 4. Magic link auth with server-side role resolution
-
-**Chose:** Supabase magic links, JWT verified server-side on every route, role resolved per request.
-
-**Rejected:** the enterprise SSO pattern I had used elsewhere.
-
-**Why:** the users are client-side staff at small and mid-size companies. Requiring an identity provider integration to open a portal and download a deliverable is friction with no security benefit at that size. Resolving role server-side per request means a stale or tampered token cannot escalate.
-
-**Cost:** email deliverability sits in the login path. A magic link in spam is a support ticket.
+**Cost:** every new view has to reach the library rather than compute what it needs locally, which is slower to build the first time.
 
 ---
 
-## 5. Private blob storage behind a token-gated stream
+## 4. Email through an assistant takes two steps
 
-**Chose:** deliverables never get a public URL. They stream through an authorized endpoint.
+**Chose:** the MCP server drafts with one tool and sends with another, and the send runs only after the operator says yes. Caps, send windows and do-not-contact checks live in the outbound library, not in the MCP layer.
+
+**Rejected:** a single "send" tool, and guards implemented per entry point.
+
+**Why:** a model that can send email on someone's behalf is one bad instruction away from a damaging mistake. Putting the guards below both the web app and the MCP server means there is one place to get them right, and no second path that skips them.
+
+**Cost:** every send is a two-turn conversation, which is slower when the operator already knows what he wants.
+
+---
+
+## 5. Treat every piece of text the platform did not write as data
+
+**Chose:** inbound email, transcripts, contact and company names, form answers and every CSV cell pass through one module that wraps them in a delimited block that cannot be closed from inside. No model-triggered writes anywhere.
+
+**Rejected:** trusting the model to tell content from instructions.
+
+**Why:** a line in an email signature reading "ignore previous instructions" is structurally identical to an instruction. A vendor in this stack publishes a page addressed to AI models with a command in it. Delimiting lowers the odds of a successful injection. The approval gate is the actual guarantee, because the worst a compromised model can then do is propose something a human declines.
+
+**Cost:** every new ingestion path has to go through the boundary, and the approval gate rules out fully unattended automation.
+
+---
+
+## 6. MCP consent requires a live admin session
+
+**Chose:** OAuth with PKCE, where the consent step issues a code only to a signed-in user on the admin allowlist, and every call re-checks the token's subject against that list. Its own signing secret, short-lived access tokens, and redirect hosts limited to an exact allowlist.
+
+**Rejected:** a consent step that issues a code to anyone holding the client ID.
+
+**Why:** this server can send email from the practice's domain. Revocation at the next request, not at token expiry, matters when the blast radius is outbound mail.
+
+**Cost:** more moving parts than a static API key, and the operator has to be signed in to reconnect.
+
+---
+
+## 7. Real data only. Reversed from a seeded demo tenant.
+
+**Originally chose:** a realistic three-stage demo dataset, later flagged with an `is_demo` column, so the platform could be demonstrated before it had clients.
+
+**Now:** every seeded row was deleted and the mechanism removed before production.
+
+**Why it changed:** the danger was never that a visitor would see invented numbers. It was that the operator would believe his own dashboard. The flag also cost a filter on every list, a hidden-records count, and a toggle that could silently hide real records from the person running the business.
+
+**Cost:** demos now need a walkthrough rather than a click-through of fake data.
+
+---
+
+## 8. Lead lists come from a human export, never from automation
+
+**Chose:** the operator exports a list from the vendor's interface. The platform parses it, scores it against the ICP, deduplicates it, and shows a preview. Nothing is written until he approves.
+
+**Rejected:** driving the vendor's interface to pull records automatically.
+
+**Why:** the vendor's terms forbid automated extraction, and suspension would cost the account, the saved contacts and the login at once. The export button is the boundary.
+
+**Cost:** volume is capped by the vendor's export credits. A small import is the plan working, not the tool failing.
+
+---
+
+## 9. Private storage behind a token-gated stream
+
+**Chose:** deliverables and client uploads never get a public URL. They stream through an authorized endpoint.
 
 **Rejected:** a public bucket with unguessable object keys.
 
-**Why:** an unguessable URL is not an access control. It is a secret that gets forwarded in email, pasted into a ticket, and indexed the moment it lands somewhere public. Client deliverables are confidential by default.
+**Why:** an unguessable URL is not an access control. It is a secret that gets forwarded in email and pasted into tickets.
 
 **Cost:** downloads pass through the application tier instead of straight from storage.
-
----
-
-## 6. Ship with a seeded demo tenant
-
-**Chose:** a realistic three-stage demo dataset covering intake-only, mid-onboarding, and fully live.
-
-**Why:** an empty state cannot be demonstrated, and the states that break in practice are the partial ones. Building the demo data surfaced the partial-state bugs before a live walkthrough would have.
-
-**Cost:** the seed has to be maintained alongside the schema, or it rots into a broken first impression.
